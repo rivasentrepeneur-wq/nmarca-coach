@@ -1,0 +1,196 @@
+require('dotenv').config();
+const { Telegraf, Markup } = require('telegraf');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const Database = require('better-sqlite3');
+const cron = require('node-cron');
+
+// 🔑 CONFIGURACIÓN
+const bot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN);
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+const db = new Database('nmarca.db');
+
+// 📚 BASE DE CONOCIMIENTO (Extraída 100% de tus PDFs)
+const KNOWLEDGE = `
+REGLAS DE ORO [NUEVA_MARCA]:
+1. NO COMER durante turno nocturno (22h-6h). Solo agua + electrolitos.
+2. Ventana alimentación: 14:00-22:00. Proteína + grasas primero. Evita carbs refinados de noche.
+3. GAFAS NOCHE (naranja-rojo) OBLIGATORIAS al salir del turno. Bloquean luz que destruye melatonina.
+4. Lámpara roja/infrarroja: 15min al despertar (cara/torso) + 10min pre-sueño.
+5. Habitación búnker: blackout total, 18-21°C, cero ruido.
+6. Suplementos: Magnesio 200-400mg pre-sueño, Omega-3 2-4g/día con comida, Vitamina D3 (medir niveles), Melatonina 0.5-1mg liberación prolongada.
+7. Caldo de huesos: 1kg huesos + 1 cebolla + 2cdas vinagre manzana + laurel/cilantro + 2cdas sal marina. Hervir 60min a fuego lento. Ideal para electrolitos en ayuno.
+8. Movimiento en ayuno: caminatas 30-60min, movilidad, fuerza ligera. EVITAR entrenamientos extremos primeros días.
+9. Si eres vegetariano: prioriza tofu, tempeh, huevos (si ovo), aguacate, aceites saludables, bajas en carbos.
+10. Embarazo/lactancia/menores: solo ayuno 12h.
+`;
+
+// 🗄️ INICIALIZAR DB
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT,
+    chronotype TEXT DEFAULT 'nocturno',
+    subscription_active INTEGER DEFAULT 0,
+    goals TEXT DEFAULT 'Recuperar energía',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    role TEXT,
+    content TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS testimonials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    content TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+//  FUNCIÓN AI COACH
+function getHistory(userId) {
+  return db.prepare('SELECT role, content FROM memory WHERE user_id=? ORDER BY created_at DESC LIMIT 8').all(userId);
+}
+
+function saveMemory(userId, role, content) {
+  db.prepare('INSERT INTO memory (user_id, role, content) VALUES (?, ?, ?)').run(userId, role, content);
+}
+
+async function askGemini(userId, userMsg) {
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+  const history = getHistory(userId).reverse().map(h => `${h.role}: ${h.content}`).join('\n');
+  
+  const prompt = `Eres [NUEVA_MARCA] Coach. Experto en cronobiología para trabajadores nocturnos.
+TONO: Empático, científico, directo. MÁX 400-600 caracteres. ESPAÑOL.
+REGLAS: Valida emoción → Ciencia breve → Solución ACCIONABLE AHORA → CTA simple.
+
+CONTEXTO USUARIO:
+- Cronotipo: ${user.chronotype}
+- Objetivo: ${user.goals}
+- Historial reciente: ${history || 'Primera interacción'}
+
+CONOCIMIENTO CIENTÍFICO:
+${KNOWLEDGE}
+
+USUARIO: ${userMsg}
+COACH:`;
+
+  const result = await model.generateContent(prompt);
+  return result.response.text().trim();
+}
+
+// 📱 HANDLERS
+bot.start(async (ctx) => {
+  const userId = ctx.from.id;
+  const username = ctx.from.username || 'Usuario';
+  
+  const exists = db.prepare('SELECT id FROM users WHERE id=?').get(userId);
+  if (!exists) {
+    db.prepare('INSERT INTO users (id, username) VALUES (?, ?)').run(userId, username);
+  }
+  
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+  const status = user.subscription_active ? '✅ Activa' : '❌ Inactiva';
+  
+  await ctx.reply(
+    `👋 ¡Hola ${username}! Soy tu Coach Circadiano [NUEVA_MARCA].\n\n` +
+    `📊 Estado suscripción: ${status}\n` +
+    `💡 Escribe tu duda o usa los comandos:\n` +
+    `/coach · /testimonio · /progreso · /activar`,
+    Markup.keyboard(['/coach', '/testimonio', '/progreso']).resize()
+  );
+});
+
+bot.command('activar', async (ctx) => {
+  // Simula activación post-pago. En prod, esto lo hace el webhook de Stripe automáticamente.
+  db.prepare('UPDATE users SET subscription_active=1 WHERE id=?').run(ctx.from.id);
+  await ctx.reply('✅ Suscripción activada. Ya puedes usar el AI Coach. Escribe /coach');
+});
+
+bot.command('coach', (ctx) => {
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(ctx.from.id);
+  if (!user.subscription_active) return ctx.reply('⚠️ Activa tu suscripción con /activar para hablar con el Coach.');
+  ctx.reply(' Escribe tu pregunta, síntoma o situación. Estoy aquí 24/7.');
+});
+
+bot.on('text', async (ctx) => {
+  const text = ctx.message.text;
+  if (text.startsWith('/')) return;
+  
+  const userId = ctx.from.id;
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+  
+  if (!user?.subscription_active) return ctx.reply('⚠️ Activa tu suscripción: /activar');
+  
+  saveMemory(userId, 'user', text);
+  await ctx.sendChatAction('typing');
+  
+  try {
+    const response = await askGemini(userId, text);
+    saveMemory(userId, 'coach', response);
+    
+    const kb = Markup.inlineKeyboard([
+      Markup.button.callback('💧 Receta Electrolitos', 'electrolytes'),
+      Markup.button.callback('📊 Ver Progreso', 'progress')
+    ]);
+    
+    await ctx.reply(response, kb);
+  } catch (err) {
+    await ctx.reply('⚠️ Procesando tu consulta. Intenta en 1 minuto.');
+  }
+});
+
+bot.action('electrolytes', async (ctx) => {
+  await ctx.answerCbQuery();
+  await ctx.reply(`🧂 RECETA ELECTROLITOS:\n• 1 vaso agua (250ml)\n• 1/4 cdta sal marina\n• Jugo 1/2 limón\n\nToma lento. Espera 10min.`);
+});
+
+bot.action('progress', async (ctx) => {
+  await ctx.answerCbQuery();
+  const userId = ctx.from.id;
+  const msgs = db.prepare('SELECT COUNT(*) as count FROM memory WHERE user_id=?').get(userId);
+  await ctx.reply(`📊 Tu progreso:\n• Conversaciones: ${msgs.count}\n• Días activo: 1\n\nPróximamente: gráficas de peso, sueño y energía.`);
+});
+
+bot.command('testimonio', async (ctx) => {
+  await ctx.reply(' Cuéntame: ¿Cómo te sentiste hoy? (Energía, sueño, ayuno, ánimo). Tu experiencia ayuda a otros.');
+});
+
+bot.on('text', async (ctx) => {
+  // Guarda testimonios si el usuario escribe libremente después de /testimonio
+  // En prod se usa FSM. Aquí simplificado: si contiene palabras clave, lo guarda.
+  const text = ctx.message.text.toLowerCase();
+  if (text.includes('hoy') || text.includes('sentí') || text.includes('ayuno') || text.includes('energía')) {
+    db.prepare('INSERT INTO testimonials (user_id, content) VALUES (?, ?)').run(ctx.from.id, ctx.message.text);
+    await ctx.reply('✅ ¡Gracias! Tu testimonio queda guardado. 🔥');
+  }
+});
+
+// ⏰ ALERTAS PROACTIVAS (Cada 15 min evalúa usuarios nocturnos)
+cron.schedule('*/15 * * * *', async () => {
+  const now = new Date();
+  const hour = now.getHours();
+  const min = now.getMinutes();
+  
+  // Solo envía si coincide con horarios críticos
+  if (hour === 21 && min >= 45 && min < 60) {
+    const users = db.prepare('SELECT id FROM users WHERE subscription_active=1 AND chronotype="nocturno"').all();
+    users.forEach(u => bot.telegram.sendMessage(u.id, '⚠️ Tu turno inicia en 15min. Última comida ligera AHORA. Después: solo agua + electrolitos.'));
+  } else if (hour === 2 && min >= 0 && min < 15) {
+    const users = db.prepare('SELECT id FROM users WHERE subscription_active=1 AND chronotype="nocturno"').all();
+    users.forEach(u => bot.telegram.sendMessage(u.id, '🧂 ALERTA ELECTROLITOS: ¿Fatiga o mareo? Toma 1 vaso agua + 1/4 cda sal marina + limón.'));
+  } else if (hour === 5 && min >= 30 && min < 45) {
+    const users = db.prepare('SELECT id FROM users WHERE subscription_active=1 AND chronotype="nocturno"').all();
+    users.forEach(u => bot.telegram.sendMessage(u.id, '️ FIN DE TURNO: Ponte GAFAS NOCHE antes de salir. Protege tu melatonina del amanecer.'));
+  }
+});
+
+//  INICIO
+console.log('🤖 [NUEVA_MARCA] Bot iniciado. Esperando mensajes...');
+bot.launch();
+
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
